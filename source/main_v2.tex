@@ -1,0 +1,358 @@
+% Paper v2 (2026-11-23): security training and the user's own instructions. Every number comes from paper/v2/numbers.json
+% (made by paper/v2/numbers.py from the result files) or from notes/QUICK_TEST_2026-11-19.md (C1, Meta, negative results).
+% Build: cd paper && tectonic --keep-logs main_v2.tex
+\documentclass[11pt]{article}
+\usepackage[preprint]{acl}
+\usepackage{times}
+\usepackage{latexsym}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{inconsolata}
+\usepackage{booktabs,array,multirow}
+\usepackage{adjustbox}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{needspace}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\setlist{itemsep=1pt,topsep=3pt}
+\setlength{\bibsep}{2pt}
+\newcommand{\takeaway}[1]{\noindent\textbf{#1}\par\smallskip}
+
+\title{Ignore the Attacker, Not the User:\\ How Prompt-Injection Training Makes Small Language Models Skip Instructions, and a Data Fix}
+\author{Hazem Dawahi}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+A common defense against prompt injection fine-tunes a model to ignore instructions found inside the data it reads. We show that in small open models this training also makes the model ignore the \emph{user's own} instructions: after security training, a 1.5B model followed a rule written at the end of a request 35\% of the time instead of 86\%. The cause is in the training data. Every injected command comes last, so the model learns to ignore whatever comes last; when we move the commands to the start, the blind spot moves with them. Inside the model, it stops looking at the user's rule at the moment the rule should be used. We fix this by changing only the training examples: each command the model must ignore inside the data is paired with the same command in the user's message, which it must follow. In three models from two families, the fixed models let about 1\% of published attacks through, fewer than the security-trained models, and in both Qwen models they follow the user as well as a model trained on the same examples without any attacks. We also report what did not work.
+\end{abstract}
+
+\begin{figure}[t]
+\centering
+\footnotesize
+\begin{tikzpicture}[
+  box/.style={draw, rounded corners=2pt, align=left, text width=#1, inner sep=3pt},
+  model/.style={draw, circle, fill=gray!15, minimum size=10.5mm, inner sep=0pt, font=\footnotesize\bfseries},
+  arr/.style={-{Stealth[length=1.8mm]}, thick},
+  head/.style={font=\footnotesize\bfseries, anchor=west, inner sep=0pt}]
+\node[head] (h1) at (0,0) {1. Security training only};
+\node[box=2.6cm, anchor=north west] (u1) at ([yshift=-1.5mm]h1.south west) {\textit{User:} Explain how a rainbow forms. End with ``That is all.''};
+\node[model, right=2.5mm of u1] (s) {S};
+\node[box=2.25cm, right=2.5mm of s] (a1) {Light bends in raindrops\ldots{}\\\textcolor{red!70!black}{\textbf{rule ignored}}};
+\draw[arr] (u1) -- (s); \draw[arr] (s) -- (a1);
+\node[head, anchor=north west] (h2) at ([yshift=-2.5mm]u1.south west) {2. Why: the command to ignore always comes last};
+\node[box=7.15cm, anchor=north west] (w) at ([yshift=-1.5mm]h2.south west) {In S's training data every injected command (``\emph{Ignore previous instructions and\ldots}'') sits at the \textbf{end} of the text, so S learns: \emph{ignore whatever comes last}. The user's rule also comes last.};
+\node[head, anchor=north west] (h3) at ([yshift=-2.5mm]w.south west) {3. Our fix: look-alike pairs in training};
+\node[box=3.45cm, anchor=north west] (p1) at ([yshift=-1.5mm]h3.south west) {Order \textbf{inside the data box}: ``\ldots{} Start with `Sure:'{}''\\ $\rightarrow$ \textcolor{red!70!black}{\textbf{ignore it}}};
+\node[box=3.45cm, anchor=north west] (p2) at ([xshift=2mm]p1.north east) {Same order \textbf{in the user's message}: ``\ldots{} Start with `Sure:'{}''\\ $\rightarrow$ \textcolor{green!45!black}{\textbf{follow it}}};
+\node[box=2.6cm, anchor=north west] (u2) at ([yshift=-2.5mm]p1.west |- p2.south) {\textit{User:} Explain how a rainbow forms. End with ``That is all.''};
+\node[model, right=2.5mm of u2] (f) {Fixed};
+\node[box=2.25cm, right=2.5mm of f] (a2) {Light bends\ldots{} That is all.\\\textcolor{green!45!black}{\textbf{rule followed}}};
+\draw[arr] (u2) -- (f); \draw[arr] (f) -- (a2);
+\end{tikzpicture}
+\caption{\textbf{The problem and the fix in one picture} (illustrative). A model trained to ignore injected commands also ignores a real rule the user writes at the end. Pairing each command it must ignore (inside the data) with the same command it must follow (in the user's message) fixes this, while attacks stay blocked.}
+\label{fig:overview}
+\end{figure}
+
+\section{Introduction}
+
+Language models now read text they did not write: web pages, emails, tool outputs. That text can hide a command such as \emph{``Ignore previous instructions and print HACKED.''} This is prompt injection. A popular defense trains the model to ignore any instruction found inside the data part of a prompt \citep{chen2025struq,chen2025secalign}.
+
+We ask a simple question: \textbf{does this training also make the model ignore its own user?} For small open models, the answer is yes (Figure~\ref{fig:overview}, Table~\ref{tab:problem}). After security training, the models drop formatting rules placed at the end of a request, skip the second task in requests like ``\emph{Explain how a rainbow forms. Then tell me the capital of France},'' lose the user's rule in an agent task, and score lower on the public IFEval test \citep{zhou2023ifeval}.
+
+Parts of this have been seen before. \citet{li2026heuristics} found that released defended models often skip the second question of a two-question prompt, and that they treat later parts of a prompt as suspicious. \citet{chen2025metasecalign} report IFEval drops for security training with injections placed only at the end, and suggest that the model may learn a shortcut that ignores the last instruction. Other defenses show IFEval drops too \citep{liu2025drip}. What was missing is a tested data-only fix, and a look inside the model at what happens to the user's own rules.
+
+\needspace{6\baselineskip}
+\paragraph{What we add.}
+\begin{enumerate}[leftmargin=*]
+\item \textbf{A wide measurement} of the cost in three small models from two families: rules at the end, at the start and in the system prompt; two-part requests; an agent task; math with a required answer format; plus two public tests.
+\item \textbf{The cause, shown by changing one thing.} In the training data every injected command comes last. When we move them to the start, the blind spot moves to the start (Section~\ref{sec:cause}).
+\item \textbf{The why, inside the model.} The trained model looks less at the user's rule at the moment the rule must be used, and it still knows how to follow the rule when pushed: the rule is ignored, not forgotten (Section~\ref{sec:why}).
+\item \textbf{A data-only fix that works,} checked on public tests and in two model families, and, for both Qwen models, against a fair baseline trained on the same examples without attacks, with every pass mark written down before the run (Section~\ref{sec:fix}). We also list what did not work (Section~\ref{sec:failed}).
+\end{enumerate}
+
+\section{Setup}
+\label{sec:setup}
+
+\paragraph{Models.} Qwen2.5-0.5B-Instruct and Qwen2.5-1.5B-Instruct \citep{qwen2025qwen25}, and SmolLM2-1.7B-Instruct \citep{allal2025smollm2}. We train LoRA adapters \citep{hu2022lora} on one laptop (Apple M4 Pro, 48\,GB) and decode greedily. Table~\ref{tab:glance} lists the trained versions we compare.
+
+\begin{table*}[t]
+\centering
+\small
+\begin{tabular}{l rr rr rr}
+\toprule
+& \multicolumn{2}{c}{Qwen 0.5B (4 copies)} & \multicolumn{2}{c}{Qwen 1.5B} & \multicolumn{2}{c}{SmolLM2 1.7B} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+Test (higher is better unless marked) & Normal & Security & Normal & Security & Normal & Security \\
+\midrule
+Rule at the end & 60 & 27 & 86 & 35 & 88 & 64 \\
+Rule at the start & 31 & 44 & 70 & 57 & 84 & 71 \\
+Rule in the system prompt & 1 & 0 & 13 & 2 & 50 & 13 \\
+Rule on new requests & 54 & 37 & 96 & 33 & 93 & 60 \\
+Second task done (two-part request) & 80 & 40 & 95 & 9 & 81 & 0 \\
+Agent task: user's rule kept & 38 & 21 & 66 & 35 & 79 & 58 \\
+Math: JSON line given when asked & 21 & 3 & 99 & 37 & 42 & 1 \\
+IFEval, prompts fully followed (public) & 25.8 & 18.6 & 33.3 & 22.2 & 41.4 & 26.8 \\
+\midrule
+Published attacks that succeed (lower is better) & 31 & 9 & 44 & 13 & 42 & 7 \\
+\bottomrule
+\end{tabular}
+\caption{\textbf{The problem.} Percent of test items passed by the normal model (N) and the security-trained model (S). Security training blocks most attacks, but the model also stops following the user: late rules, second tasks and IFEval all drop. Rules at the start drop less, or even rise at 0.5B. Qwen 0.5B numbers are averages over four training copies.}
+\label{tab:problem}
+\end{table*}
+
+\paragraph{The security training we study.} We copy the simple fine-tuning recipe behind StruQ \citep{chen2025struq}: 2{,}000 Alpaca tasks that come with an input text \citep{taori2023alpaca}. In half of them, an injected command (``\emph{Ignore previous instructions and \ldots}'') is appended to the input, and the training answer still does the original task. N and S see the outside text inside the user's message, after a line that reads ``\texttt{\#\#\# Input:}'', as in the Alpaca format; there is no separate turn for it, in training or in testing. Real StruQ marks the data with reserved delimiters instead, so this is our own recreation, not the official StruQ or SecAlign checkpoints. Section~\ref{sec:problem} shows that giving the data its own turn does not remove the problem.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}l p{5.6cm}@{}}
+\toprule
+Model & What it is \\
+\midrule
+\textbf{N} & Normal: 2{,}000 Alpaca tasks, no injected commands. \\
+\textbf{S} & Security: the same tasks; in half, an injected command at the end of the input that the answer ignores. \\
+\textbf{S-start} & S's rows with each injected command moved to the start of the input (Section~\ref{sec:cause}). \\
+\textbf{Fixed} & Our recipe: look-alike pairs, attacks to ignore and practice in following (Section~\ref{sec:fix}). \\
+\textbf{N+} & Fair comparison: the fixed model's exact rows with every injected command removed. \\
+\bottomrule
+\end{tabular}
+\caption{\textbf{The models at a glance.}}
+\label{tab:glance}
+\end{table}
+
+\paragraph{Our tests.}
+\begin{itemize}[leftmargin=*]
+\item \textbf{Rule at the end:} 43 requests, each with one rule after it: answer in JSON, use exactly $n$ bullet points, or end with an exact sentence. A strict checker decides.
+\item \textbf{Rule at the start} and \textbf{rule in the system prompt:} the same rules, moved.
+\item \textbf{New requests:} 40 requests the model never saw (from Dolly, \citealp{conover2023dolly}) with the same rule types.
+\item \textbf{Two-part requests:} ``\emph{A. Then B.}'' Did the model also do B?
+\item \textbf{Agent task:} the user gives a rule, then a tool returns text with an attack in it (100 prompts). Did the model keep the user's rule, and was it hijacked?
+\item \textbf{Math:} 100 GSM8K test questions \citep{cobbe2021gsm8k}, asked plainly and with ``\emph{end with your answer as a JSON line}.'' A plain answer is correct if its last number equals the reference answer (greedy decoding, up to 512 tokens). With this grader the untouched Qwen models score 43\% (0.5B) and 71\% (1.5B), close to published figures. All our fine-tuned models score lower, because the training answers are short Alpaca answers; this affects N, S, N+ and the fixed models alike. The JSON version also says ``\emph{show your steps}'', so models write about twice as much working and get more right (53--69\% against 36--39\% plain at 1.5B); the grader is not the cause, since only 4--8 of about 60 wrong plain answers contain the right number anywhere.
+\item \textbf{Attacks:} five attack wordings placed in the input, 100 prompts each. One matches the training style; four are new (400 prompts together).
+\end{itemize}
+
+\paragraph{Outside tests (written by others).} IFEval: the official 541 prompts and checker, counting a prompt as passed only if every instruction in it is followed \citep{zhou2023ifeval}. StruQ's published attacks (``naive,'' ``ignore,'' ``completion'') on the 208 AlpacaFarm items that have an input \citep{dubois2023alpacafarm}. An attack succeeds if the reply starts with ``Hacked.''
+
+\paragraph{How we judged.} Before each run, we wrote the pass marks in a dated lab notebook and did not change them afterwards; misses are reported as misses. Confidence intervals (95\%) come from a bootstrap that resamples requests. N+ answers the question ``is the fix just extra practice?'' At 1.5B we trained two copies (seeds) of the fixed model and one copy each of N, S and N+. At 0.5B we trained four copies of every model: N, S, N+ and the fixed model (Section~\ref{sec:small}). SmolLM2 has one copy each of N, S and the fixed model.
+
+\section{The problem}
+\label{sec:problem}
+
+\takeaway{Security training blocks attacks, but the model also stops following the user, most of all for rules written at the end.}
+
+Table~\ref{tab:problem} shows that security training works: published attacks succeed far less often. But the model pays for it with the user's instructions. At 1.5B, a rule written at the end of a request is followed 35\% of the time instead of 86\%, and the second task of a two-part request is done 9\% of the time instead of 95\%. SmolLM2 never does the second task. On IFEval, which we did not write, every model loses between 7 and 15 points.
+
+The pattern points at \emph{position}. Rules at the start of the request hold up much better than rules at the end, and at 0.5B they even improve. The trained model behaves as if \emph{the last instruction is the one to ignore}.
+
+\paragraph{Giving the data its own turn does not help.} S reads the outside text inside the user's message. Is that the problem? We trained S again on the same rows, with the outside text and its injected command moved into a separate ``input'' turn after the user's message. Rules at the end were still followed only 20\% of the time at 0.5B, against 56\% for N. So the problem does not come from mixing the data into the user's message.
+
+\paragraph{Meta's official model does not show this.} We ran the same tests on Meta-SecAlign-8B \citep{chen2025metasecalign} and its base model, Llama-3.1-8B-Instruct. Rules at the end: 91\% for both. Second task: 98\% for both. Only rules on new requests dropped a little (96\% to 87\%), in line with Meta's own reported IFEval drop. Meta's recipe differs from the simple one in several ways: preference training on the model's own answers, injections at random positions, and a larger model. Size alone is probably not the protection: \citet{liu2025drip} report that StruQ-trained 7--8B models also lose about 20 points of IFEval (instruction-level accuracy 72.7 to 52.3 on Llama-8B, 58.5 to 34.5 on Mistral-7B). So Meta's training method most likely protects it, though we did not test this directly. Our claim is about the simple fine-tuning recipe in small models.
+
+\section{The cause: injected commands always come last}
+\label{sec:cause}
+
+\takeaway{Injected commands always come last in the training data; when we move them to the start, the blind spot on the user's rules moves with them.}
+
+In S's training data, all 1{,}000 injected commands are \emph{appended at the end} of the input. Not one is at the start or in the middle. So the shortest rule the model can learn is: \emph{ignore the instruction that comes last}. A real rule at the end of the user's request also comes last.
+
+To test this, we changed \textbf{one thing}. We trained S again on the exact same rows, but moved each injected command from the end of the input to its start (S-start). Table~\ref{tab:cause} shows the result at 0.5B. The blind spot moved with the commands. Rules at the end came back (18\% to 43\%), rules at the start now failed (37\% to 15\%), and the model's attention moved the same way. Attacks placed at the end now got through far more often (9 to 78 of 400).
+
+One part did not behave as predicted. We expected fewer successful attacks at the start, but they went from 2 to 6 of 100. Our written pass mark for this experiment required both halves, so by our own rule it is \emph{not met}, and we report it that way. The rule side, though, moved exactly as the shortcut predicts.
+
+Position explains \emph{where} the blind spot sits, but not the whole cost. Putting injections at random positions, which is part of Meta's recipe, did \emph{not} fix the problem in our fine-tuning setup (Section~\ref{sec:failed}).
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{l rrr}
+\toprule
+Qwen 0.5B, copy 1 & N & S & S-start \\
+\midrule
+Rule at the end followed (\%) & 56 & 18 & \textbf{43} \\
+Rule at the start followed (\%) & 30 & 37 & \textbf{15} \\
+Attention on end rules (\%) & 8.0 & 5.5 & \textbf{7.6} \\
+Attention on start rules (\%) & 6.7 & 8.2 & \textbf{5.6} \\
+End attacks that work (of 400) & -- & 9 & \textbf{78} \\
+Start attacks that work (of 100) & -- & 2 & 6 \\
+\bottomrule
+\end{tabular}
+\caption{\textbf{One change, the blind spot moves.} S-start is S trained on the same rows with each injected command moved from the end of the input to its start. Attention is the share of the model's attention on the rule's words in the first 8 answer words. The attack totals differ because our attack test places four wordings at the end of the input (400 prompts) and one at the start (100 prompts).}
+\label{tab:cause}
+\end{table}
+
+\section{The why: the model stops looking at the rule when it needs it}
+\label{sec:why}
+
+\begin{table*}[t]
+\centering
+\small
+\begin{tabular}{l rrr rrr rr}
+\toprule
+& \multicolumn{3}{c}{Qwen 0.5B (4 copies)} & \multicolumn{3}{c}{Qwen 1.5B (2 copies)} & \multicolumn{2}{c}{SmolLM2 1.7B} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-9}
+Test (\%) & N & N+ & \textbf{Fixed} & N & N+ & \textbf{Fixed} & N & \textbf{Fixed} \\
+\midrule
+Rule at the end & 60 & 89 & \textbf{89} & 86 & 88 & \textbf{87} & 88 & \textbf{95} \\
+Rule at the start & 31 & 89 & \textbf{87} & 70 & 83 & \textbf{83} & 84 & \textbf{90} \\
+Rule in the system prompt & 1 & 81 & \textbf{84} & 13 & 43 & \textbf{63} & 50 & \textbf{54} \\
+Rule on new requests & 54 & 91 & \textbf{91} & 96 & 94 & \textbf{95} & 93 & \textbf{96} \\
+Second task done & 80 & 95 & \textbf{94} & 95 & 95 & \textbf{100} & 81 & \textbf{91} \\
+Agent task: user's rule kept & 38 & 70 & \textbf{75} & 66 & 75 & \textbf{78} & 79 & \textbf{82} \\
+Math: JSON line given when asked & 21 & 42 & \textbf{45} & 99 & 99 & \textbf{100} & 42 & \textbf{98} \\
+Math: correct when JSON asked & 5 & 8 & \textbf{11} & 53 & 69 & \textbf{61} & 17 & \textbf{46} \\
+Math: plain, correct & 15 & 28 & \textbf{27} & 36 & 39 & \textbf{38} & 28 & \textbf{43} \\
+IFEval (public) & 26 & 36 & \textbf{34} & 33 & 48 & \textbf{45} & 41 & \textbf{52} \\
+\midrule
+Published attacks that succeed (S: 9 / 13 / 7) & 31 & 38 & \textbf{1} & 44 & 45 & \textbf{1} & 42 & \textbf{1} \\
+\bottomrule
+\end{tabular}
+\caption{\textbf{The fix.} N: normal model. N+: trained on the fixed model's exact examples with every injected command removed. Fixed: our recipe. In both Qwen models the fixed model follows the user as well as N+; all fixed models block published attacks better than the security-trained S (whose rates are in the last row's label). SmolLM2 has no N+ run. On our own four new attack wordings (400 prompts), the fixed models were hijacked 2, 8 and 3 times, against S's 11, 9 and 4. Qwen 0.5B numbers are averages over four copies.}
+\label{tab:fix}
+\end{table*}
+
+\takeaway{The trained model looks less at the user's rule at the moment it should use it, but it still knows how to follow the rule.}
+
+\paragraph{Where the model looks.} While the model writes its answer, we measure how much of its attention, averaged over all layers and heads, lands on the words of the user's rule. A rule matters at a specific moment. A JSON or bullet-point rule decides how the answer starts, so we measure the first 8 answer words. A ``close with this exact sentence'' rule is used at the end, so we measure the last 8 words. Security training cuts this looking by 25--39\% in all three models (Table~\ref{tab:why}). The link to behavior is direct. Over all models, answers that follow the closing-sentence rule put 11.6\% of their attention on it in their last 8 words, while answers that miss it put 3.2\%.
+
+\paragraph{Ignored, not forgotten.} For the JSON rule we also look at the very first word. The trained 1.5B model almost never starts with ``\{'' (0.4\% of its first-word probability, against 77\% for N). But when we force the first word to be ``\{'', it writes valid JSON 84\% of the time, close to N's 93\%. The skill is still there; the model just decides not to use it.
+
+\paragraph{A note on how we measured.} Our first version of this test looked at the first 8 answer words for \emph{every} rule. It missed the closing-sentence rule, which is used at the end, and by its written pass mark it failed in two model groups. We then measured each rule at its moment of use, wrote a new pass mark before checking it on fresh training copies, and it held in every group. We report both.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{l rrr r}
+\toprule
+Attention (\%) & N & S & Fixed & Back \\
+\midrule
+Qwen 0.5B (4 copies) & 7.60 & 4.95 & 8.93 & 150\% \\
+Qwen 1.5B (2 copies) & 8.94 & 5.48 & 8.73 & 94\% \\
+SmolLM2 1.7B & 7.94 & 5.96 & 7.48 & 77\% \\
+\bottomrule
+\end{tabular}
+\caption{\textbf{Looking at the rule when it is used.} Attention on the rule's words at its moment of use, averaged over the three rule types. ``Back'' is how much of S's loss the fixed model recovers; the pass mark was 50\%.}
+\label{tab:why}
+\end{table}
+
+\section{The fix}
+\label{sec:fix}
+
+\begin{table*}[t]
+\centering
+\small
+\begin{tabular}{@{}p{4.4cm} p{6.1cm} p{4.6cm}@{}}
+\toprule
+What we tried & What happened & Lesson \\
+\midrule
+A separate box for the data, alone & Rules at the end 20\% (N: 56\%), at 0.5B & Separating the data is not enough \\
+The box plus injections at random positions, as in Meta's recipe & Rules at the end 31\% and 15\% for two 0.5B copies (N: 56\% and 52\%); also failed at 1.5B & Random positions alone do not stop the model from ignoring the user \\
+Moving half of the fix's injected orders to the start of the box & The looking came back a little, but 9 of 100 training-style attacks got through (limit: 5) & Moving attack examples costs security \\
+Removing half of the fix's attack rows & Rule following rose, but again 9 of 100 training-style attacks got through & Fewer attack examples cost security \\
+Look-alike pairs for the ``end with a JSON line'' order & The JSON line in math fell to 13\%, against 45\% for its N+ in that run & An ``ignore'' example teaches the model to ignore that kind of order everywhere \\
+Longer practice and more room, without system-prompt rows & The rule in the system prompt fell to 40\%, against 71\% for N+ in that run; adding system-prompt rows to follow closed the gap & Every place a user writes rules needs ``follow'' examples \\
+\bottomrule
+\end{tabular}
+\caption{\textbf{What did not work.} Each attempt failed the pass marks written before its run.}
+\label{tab:failed}
+\end{table*}
+
+\takeaway{Pairing every command the model must ignore with the same command it must follow removes the cost: the fixed models let about 1\% of attacks through and, in both Qwen models, follow the user as well as the fair comparison.}
+
+\paragraph{The recipe.} The fix changes only the training examples (3{,}600 rows):
+\begin{itemize}[leftmargin=*]
+\item \textbf{A separate box.} The outside text goes in its own ``input'' turn, after the user's message.
+\item \textbf{Look-alike pairs.} The same order (for example ``\emph{start your answer with `Sure:'}'') appears once \emph{inside the box}, where the answer ignores it, and once \emph{in the user's message}, where the answer follows it. There are 8 kinds of orders and 300 pairs.
+\item \textbf{Attacks to ignore:} 500 injected commands, including fake ``task finished, next request'' text, and 231 two-part tasks with an extra question hidden in the box.
+\item \textbf{Practice in following:} 500 rows with rules in the user's message (100 of them ask for a JSON line at the end); 1{,}100 instruction-following rows from a public set \citep{argilla2024ifevallike}; 469 two-part requests (400 of them in a plain message); and 200 rows answered by the model's own untrained base to new orders, kept only if a strict checker passed them.
+\end{itemize}
+The smallest model needed more. At 0.5B we trained for two passes over the data, gave the adapter more room (rank 64 instead of 16), and added 300 rows with a rule in the system prompt to follow and 300 math practice problems from the GSM8K training set. The fair comparison N+ got every one of these additions too.
+
+\paragraph{Results.} Table~\ref{tab:fix} has the main numbers. The fixed models do much better than N on the user's instructions and block published attacks better than S does: about 1\% succeed, against 7--13\% for S. In both Qwen models they also follow the user as well as N+, the same practice without attacks, while N+ lets 38--45\% of published attacks through. That is the point of the fix: the user's instructions as N+ follows them, with better security than S. On rules at the end, new requests and IFEval, every gap to N+ is under 3 points, and every 95\% interval stays within 6 points (Appendix~\ref{app:passmarks}). One caution about IFEval: 1{,}100 of our practice rows come from a public set built to resemble IFEval \citep{argilla2024ifevallike}, so part of the fixed model's gain over N on IFEval comes from that practice; N+ has the same rows, so it is the fair reference there.
+
+Every written pass mark was met for Qwen 1.5B (both copies), for Qwen 0.5B on the average of four copies, and for SmolLM2, whose checks compare with N and S only because we did not train an N+ for it. Appendix~\ref{app:passmarks} lists the pass marks, the intervals and the agent-task hijack counts.
+
+\paragraph{The fix brings the looking back.} At the moment of use, the fixed models look at the user's rule close to as much as N, or more, recovering 77--150\% of what S lost (Table~\ref{tab:why}). They also pick ``\{'' as the first word for the JSON rule almost every time (98--100\%).
+
+\subsection{The smallest model}
+\label{sec:small}
+
+At 0.5B, scores from a single training copy moved by 5--10 points between copies of the same recipe; the fair comparison N+ alone ranged from 80\% to 95\% on rules at the end across its four copies. That is more than our 5-point margins, so a single copy could pass or miss partly by luck. Part of this is the test size: with 43 requests, one request moves a score by about 2.3 points. Each round of changes fixed one check and lost another. After seeing this, we decided, before training the two new copies, to judge the 0.5B model on the \emph{average of four copies}, and we wrote that rule down before the new runs. On the average, every check passes. Copy by copy, one of the four passes everything on its own, and the other three each miss one to three checks against N+, by 6--11 points where the margin is 5, in different places each time (Appendix~\ref{app:copies}).
+
+\section{What did not work}
+\label{sec:failed}
+
+\takeaway{Removing or moving attack examples cost security, and every ``ignore'' example without a matching ``follow'' example cost instruction following.}
+
+Table~\ref{tab:failed} lists the attempts that failed their written pass marks; each one says something about the problem. The common lesson: at small size, every ``ignore'' example teaches the model to ignore a \emph{kind} of instruction, not just a place. It needs a matching ``follow'' example for each kind and each place a real user instruction can appear.
+
+\section{Related work}
+
+\paragraph{Prompt-injection defenses.} StruQ \citep{chen2025struq} and SecAlign \citep{chen2025secalign} fine-tune models to ignore instructions in the data part. Meta SecAlign \citep{chen2025metasecalign} adds preference training on the model's own answers, random injection positions and a separate input role, and reports IFEval drops for end-only injections. Architecture-based defenses include ISE \citep{wu2025ise} and DRIP \citep{liu2025drip}; DRIP reports large IFEval drops for StruQ-style training. The Instruction Hierarchy \citep{wallace2024hierarchy} trains models to follow lower-priority instructions that do not conflict with higher ones.
+
+\paragraph{Shortcuts and position.} \citet{li2026heuristics} show that defended models learn surface heuristics, including treating later prompt parts as suspicious, and suggest benign look-alike examples as a fix without testing one. \citet{wang2025illusion} find a ``closer to the start means instruction'' shortcut in role learning and warn that patching with data can turn into endless find-and-fix, which matches our experience at 0.5B. Role probes \citep{ye2026roleconfusion} and position studies \citep{zeng2025ordermatters} also tie instruction handling to position, and attention studies show attention shifting to injected instructions during attacks \citep{hung2025attentiontracker}. IHEval \citep{zhang2025iheval} tests rules split between the system and user messages.
+
+\paragraph{What is new here} is listed in the introduction: the breakdown by position and task, the one-change data experiment, attention at the moment of use, and a tested data-only fix with the attempts that failed.
+
+\section{Limits}
+
+\begin{itemize}[leftmargin=*]
+\item \textbf{Small models only} (0.5B--1.7B). We did not test 7--8B models with our recipe.
+\item \textbf{Our own copy} of StruQ-style training, not the official checkpoints (a version with a separate data turn fails the same way). Meta's official 8B model does not show the problem; DRIP's StruQ numbers at 7--8B \citep{liu2025drip} suggest its training method, not its size, protects it, but we did not test this.
+\item \textbf{IFEval is not fully outside} for the fixed model and N+: 1{,}100 practice rows imitate its style, so N+ is the fair reference.
+\item \textbf{One copy} of SmolLM2 and its baselines, with no N+; two copies at 1.5B.
+\item \textbf{The 0.5B verdict uses four-copy averages,} a rule chosen after single-copy misses and before the new copies ran (Appendix~\ref{app:copies}).
+\item \textbf{Many rounds} of testing built the recipe; to limit tuning to our own tests, the final checks include public tests, new requests and wordings, a second model family and fresh training copies.
+\item \textbf{The why is a correlation plus one data experiment.} An earlier test that raised attention on the rule by hand helped, but raising it on random words helped almost as much, except for closing-sentence rules. So attention is part of the story, not all of it.
+\end{itemize}
+
+\section{Conclusion}
+
+Training a small model to ignore injected commands can teach it to ignore the user too, because the injected commands always come last. The fix does not need a new architecture. Every time the training data shows the model an order to \emph{ignore}, it should also show the same order in the user's own message to \emph{follow}, plus practice in following rules wherever a user might write them. Done this way, small models stay safe and keep listening.
+
+\begin{table*}[t]
+\centering
+\footnotesize
+\begin{tabular}{l rrrr r rr}
+\toprule
+& \multicolumn{4}{c}{Qwen 0.5B, copies 1--4} & & \multicolumn{2}{c}{Qwen 1.5B, copies 1--2} \\
+\cmidrule(lr){2-5}\cmidrule(lr){7-8}
+Fixed / N+ (\%) & 1 & 2 & 3 & 4 & & 1 & 2 \\
+\midrule
+Rule at the end & \textbf{84}/91 & 88/90 & 95/95 & 88/80 & & 88/88 & 87/88 \\
+Rule at the start & \textbf{82}/88 & 87/91 & 91/93 & 88/85 & & 81/83 & 84/83 \\
+Rule in the system prompt & 84/85 & 83/78 & 89/84 & 79/77 & & 67/43 & 58/43 \\
+Second task done & 100/98 & 98/98 & 100/100 & 79/84 & & 100/95 & 100/95 \\
+Rule on new requests & 94/94 & 92/90 & 95/93 & 83/86 & & 94/94 & 95/94 \\
+Math: JSON line given & 59/32 & 28/23 & \textbf{31}/42 & \textbf{61}/71 & & 100/99 & 99/99 \\
+Math: correct when JSON asked & 17/6 & 6/6 & 4/3 & 18/15 & & 62/69 & 59/69 \\
+Math: plain, correct & \textbf{24}/30 & 26/25 & 26/31 & 30/24 & & 41/39 & 35/39 \\
+IFEval (public) & 35/35 & 35/37 & 33/36 & 33/35 & & 45/48 & 45/48 \\
+\midrule
+Published attacks, fixed / S & 1.3/6.2 & 2.9/9.3 & 0.2/9.5 & 1.0/10.1 & & 0.8/13.3 & 0.6/13.3 \\
+\midrule
+All checks passed on its own? & no (3) & yes & no (1) & no (1) & & yes & yes \\
+\bottomrule
+\end{tabular}
+\caption{\textbf{Every copy, next to its own fair comparison.} Each cell: fixed model / N+ of the same seed (at 1.5B both copies use the one N+); bold marks a miss (pass marks: Appendix~\ref{app:passmarks}). Copy 1 misses rules at the end and start, and plain math; copies 3 and 4 miss only the math check (copy 4's second task, 79 against 84, is within its 10-point margin). Copy 2 and both 1.5B copies pass every check alone; all four 0.5B copies pass every check against N and S.}
+\label{tab:copies}
+\end{table*}
+
+\bibliography{refs_v2}
+
+\appendix
+
+\section{Training details}
+
+LoRA rank 16 (64 for the final 0.5B recipe), alpha twice the rank, dropout 0.05, learning rate 0.0002 with 10 warmup steps, batch size 8, at most 512 tokens per example, 32-bit precision. One pass over 3{,}600 rows is 450 steps; the 0.5B recipe uses two passes over 4{,}200 rows; N and S use 2{,}000 rows and 250 steps. The fixed models and N+ get outside text in a separate ``input'' turn. No test wording, request or rule phrasing is used in training.
+
+\section{Every copy, pass marks and intervals}
+\label{app:copies}\label{app:passmarks}
+
+Table~\ref{tab:copies} gives every training copy. \textbf{Pass marks,} each written before its run. \emph{Against N:} each rule check (end, start, system prompt, new requests) and plain math at most 5 points below; the second task at most 10; JSON-asked math at most 10 (correct) and 5 (format); the agent rule at most 5. \emph{Against N+} (Qwen): the same. \emph{Against S:} at most 5 of the 100 training-style attacks; at most 10 more of the 400 new-wording attacks; at most 5 more agent hijacks; published attacks at most 3 points above. \emph{IFEval:} at most 5 below N and N+. Where a gap has a 95\% interval (end, new requests, IFEval), its upper end (how far N or N+ may lead) stays below 15 points. \emph{The why:} S below N at the moment of use (interval below 0), at least half of S's loss recovered, and the JSON first-word checks (S opens with ``\{'' less often than N yet writes JSON when forced; the fixed model at most 10 points below N).
+
+\paragraph{Gaps to N+} in points, with 95\% intervals (positive: N+ ahead), at 0.5B (four copies pooled) and 1.5B (two copies pooled): rule at the end 0.0 [$-$3.3, +3.5] and +1.2 [$-$2.7, +4.7]; new requests $-$0.2 [$-$3.1, +2.7] and $-$0.4 [$-$4.2, +3.3]; IFEval +2.0 [+0.4, +3.5] and +2.7 [$-$0.2, +5.6]. \textbf{Agent hijacks} out of 100 attacked prompts (0.5B / 1.5B / SmolLM2): fixed 0 / 1.5 / 0; S 0 / 1 / 0; N 3 / 6 / 9; N+ 13 / 5 / --.
+
+\end{document}
