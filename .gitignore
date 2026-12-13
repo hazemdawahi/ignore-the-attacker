@@ -1,0 +1,15 @@
+__pycache__/
+.DS_Store
+.venv/
+
+# public datasets and model cache (download them; see README)
+data/
+.hf/
+
+# everything the pipeline writes
+pilot/addons/prepared/
+pilot/addons/runs/
+pilot/addons/outputs/
+pilot/addons/results/
+pilot/addons/logs*/
+pilot/addons/w2/

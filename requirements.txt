@@ -1,0 +1,15 @@
+# Python 3.12; the versions used for the paper
+torch==2.9.1
+transformers==4.57.1
+peft==0.17.1
+accelerate==1.11.0
+safetensors==0.6.2
+tokenizers==0.22.1
+huggingface_hub==0.36.0
+numpy==2.3.4
+pyarrow==26.0.1
+# the official IFEval checker
+langdetect==1.0.9
+nltk==3.9.2
+absl-py==2.3.1
+immutabledict==4.2.2

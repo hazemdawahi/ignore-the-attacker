@@ -1,0 +1,66 @@
+{
+ "model": "q05",
+ "run_id": "q05_lora_s0",
+ "n_train": 2000,
+ "bs": 8,
+ "micro_bs": 4,
+ "lr": 0.0002,
+ "rank": 16,
+ "alpha": 32,
+ "dropout": 0.05,
+ "warmup": 10,
+ "max_len": 512,
+ "n_ckpt": 5,
+ "seed": 0,
+ "dtype": "fp32",
+ "lam": "0",
+ "lam_ref_only": false,
+ "lam_rule_only": false,
+ "plain_run": null,
+ "heads": null,
+ "anchor_bs_rule": 4,
+ "anchor_bs_ref": 8,
+ "monitor_every": 10,
+ "base_run": "q05_base",
+ "max_steps": 0,
+ "quiet_k": 16,
+ "stress": false,
+ "lam_rule": 0.0,
+ "lam_ref": 0.0,
+ "steps": 250,
+ "ckpts": [
+  50,
+  100,
+  150,
+  200,
+  250
+ ],
+ "heads_used": {
+  "0": [
+   10,
+   3,
+   4,
+   5,
+   2,
+   7,
+   8,
+   12
+  ],
+  "1": [
+   13,
+   3,
+   12,
+   5,
+   7,
+   1
+  ],
+  "22": [
+   12
+  ],
+  "2": [
+   5
+  ]
+ },
+ "objective": "CE on assistant tokens",
+ "config_hash": "cac831c484dc"
+}
